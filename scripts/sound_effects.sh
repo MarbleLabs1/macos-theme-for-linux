@@ -4,6 +4,11 @@ IFS=$'\n\t'
 
 # sound_effects.sh - Installs and configures macOS-like sound effects
 
+# Base URL for downloading macOS sound effect (.aiff) files.
+# Override via SOUNDS_BASE_URL env var or --base-url CLI flag.
+DEFAULT_SOUNDS_BASE_URL="https://raw.githubusercontent.com/IvanHanloth/Rhythm2000s/main/assets/reference/mac-os-x/sounds"
+SOUNDS_BASE_URL="${SOUNDS_BASE_URL:-$DEFAULT_SOUNDS_BASE_URL}"
+
 detect_desktop_env() {
     if [ -n "${XDG_CURRENT_DESKTOP:-}" ]; then
         echo "$XDG_CURRENT_DESKTOP"
@@ -26,54 +31,149 @@ detect_desktop_env() {
     fi
 }
 
+_run_gsettings() {
+    if [ -n "${SUDO_USER:-}" ]; then
+        sudo -u "$SUDO_USER" gsettings "$@" 2>/dev/null || true
+    else
+        gsettings "$@" 2>/dev/null || true
+    fi
+}
+
+_set_kde_sound_theme() {
+    local kde_config="$1"
+    local theme_name="$2"
+
+    mkdir -p "$(dirname "$kde_config")"
+
+    if [ ! -f "$kde_config" ]; then
+        cat > "$kde_config" <<END
+[Sounds]
+Theme=${theme_name}
+END
+        return 0
+    fi
+
+    local tmp_file
+    tmp_file="$(mktemp)"
+
+    awk -v theme="$theme_name" '
+        BEGIN {
+            in_sounds = 0
+            seen_sounds = 0
+            updated_theme = 0
+        }
+        /^\[.*\][[:space:]]*$/ {
+            if (in_sounds && !updated_theme) {
+                print "Theme=" theme
+                updated_theme = 1
+            }
+            if ($0 ~ /^\[Sounds\][[:space:]]*$/) {
+                in_sounds = 1
+                seen_sounds = 1
+            } else {
+                in_sounds = 0
+            }
+            print $0
+            next
+        }
+        in_sounds && /^Theme=/ {
+            if (!updated_theme) {
+                print "Theme=" theme
+                updated_theme = 1
+            }
+            next
+        }
+        {
+            print $0
+        }
+        END {
+            if (in_sounds && !updated_theme) {
+                print "Theme=" theme
+            } else if (!seen_sounds) {
+                if (NR > 0) {
+                    print ""
+                }
+                print "[Sounds]"
+                print "Theme=" theme
+            }
+        }
+    ' "$kde_config" > "$tmp_file"
+
+    cat "$tmp_file" > "$kde_config"
+    rm -f "$tmp_file"
+}
+
 install_sound_effects() {
     local user_home="$1"
     local installation_type="$2"
+    local base_url="${3:-$SOUNDS_BASE_URL}"
+    base_url="${base_url%/}"
 
     if [ "$installation_type" != "complete" ]; then
         return 0
+    fi
+
+    if ! command -v curl >/dev/null 2>&1; then
+        echo "Error: curl is required to download sound effects." >&2
+        return 1
     fi
 
     echo "Installing macOS sound effects..."
     local sounds_dir="$user_home/.local/share/sounds/macos"
     mkdir -p "$sounds_dir/stereo"
 
-    local sound_urls=(
-        "https://github.com/petrstepanov/macos-sounds/raw/main/sounds/Basso.aiff"
-        "https://github.com/petrstepanov/macos-sounds/raw/main/sounds/Blow.aiff"
-        "https://github.com/petrstepanov/macos-sounds/raw/main/sounds/Bottle.aiff"
-        "https://github.com/petrstepanov/macos-sounds/raw/main/sounds/Frog.aiff"
-        "https://github.com/petrstepanov/macos-sounds/raw/main/sounds/Funk.aiff"
-        "https://github.com/petrstepanov/macos-sounds/raw/main/sounds/Glass.aiff"
-        "https://github.com/petrstepanov/macos-sounds/raw/main/sounds/Hero.aiff"
-        "https://github.com/petrstepanov/macos-sounds/raw/main/sounds/Morse.aiff"
-        "https://github.com/petrstepanov/macos-sounds/raw/main/sounds/Ping.aiff"
-        "https://github.com/petrstepanov/macos-sounds/raw/main/sounds/Pop.aiff"
-        "https://github.com/petrstepanov/macos-sounds/raw/main/sounds/Purr.aiff"
-        "https://github.com/petrstepanov/macos-sounds/raw/main/sounds/Sosumi.aiff"
-        "https://github.com/petrstepanov/macos-sounds/raw/main/sounds/Submarine.aiff"
-        "https://github.com/petrstepanov/macos-sounds/raw/main/sounds/Tink.aiff"
+    local sounds=(
+        Basso
+        Blow
+        Bottle
+        Frog
+        Funk
+        Glass
+        Hero
+        Morse
+        Ping
+        Pop
+        Purr
+        Sosumi
+        Submarine
+        Tink
     )
 
-    for url in "${sound_urls[@]}"; do
-        local filename
-        filename=$(basename "$url")
-        local output_wav="${filename%.aiff}.wav"
+    local has_ffmpeg=false
+    if command -v ffmpeg >/dev/null 2>&1; then
+        has_ffmpeg=true
+    fi
 
-        if ! curl -s -o "/tmp/$filename" "$url"; then
+    local tmp_dir
+    tmp_dir="$(mktemp -d)"
+
+    local sound filename output_wav url tmp_file
+    for sound in "${sounds[@]}"; do
+        filename="${sound}.aiff"
+        output_wav="${sound}.wav"
+        url="${base_url}/${filename}"
+        tmp_file="$tmp_dir/$filename"
+
+        echo "Downloading $filename..."
+
+        if ! curl -fLsS -o "$tmp_file" "$url"; then
             echo "⚠️ Warning: Failed to download sound: $url"
             continue
         fi
 
-        if command -v ffmpeg &> /dev/null; then
-            if ! ffmpeg -i "/tmp/$filename" -y "$sounds_dir/stereo/$output_wav" -loglevel error; then
+        if [ "$has_ffmpeg" = true ]; then
+            if ! ffmpeg -nostdin -y -loglevel error -i "$tmp_file" "$sounds_dir/stereo/$output_wav"; then
                 echo "⚠️ Warning: Failed to convert $filename to WAV"
-                cp "/tmp/$filename" "$sounds_dir/stereo/"
+                cp "$tmp_file" "$sounds_dir/stereo/"
             fi
         else
-            cp "/tmp/$filename" "$sounds_dir/stereo/"
+            cp "$tmp_file" "$sounds_dir/stereo/"
         fi
+
+        rm -f "$tmp_file"
     done
+
+    rm -rf "$tmp_dir"
 
     cat > "$sounds_dir/index.theme" <<'END'
 [Sound Theme]
@@ -113,18 +213,19 @@ configure_system_sounds() {
 
     case "$desktop_env" in
         *GNOME*|*Ubuntu*)
-            sudo -u "$SUDO_USER" gsettings set org.gnome.desktop.sound theme-name "macos" 2>/dev/null || true
-            sudo -u "$SUDO_USER" gsettings set org.gnome.desktop.sound input-feedback-sounds true 2>/dev/null || true
+            _run_gsettings set org.gnome.desktop.sound theme-name "macos"
+            _run_gsettings set org.gnome.desktop.sound input-feedback-sounds true
             ;;
         *XFCE*)
             local xfconf_dir="$user_home/.config/xfce4/xfconf/xfce-perchannel-xml"
+            local xfconf_file="$xfconf_dir/xfce4-settings-manager.xml"
             mkdir -p "$xfconf_dir"
-            if [ -f "$xfconf_dir/xfce4-settings-manager.xml" ]; then
-                sed -i 's|<property name="EnableInputFeedbackSounds" type="bool" value="false"/>|<property name="EnableInputFeedbackSounds" type="bool" value="true"/>|g' "$xfconf_dir/xfce4-settings-manager.xml"
-                sed -i 's|<property name="EnableEventSounds" type="bool" value="false"/>|<property name="EnableEventSounds" type="bool" value="true"/>|g' "$xfconf_dir/xfce4-settings-manager.xml"
-                sed -i 's|<property name="SoundThemeName" type="string" value=".*"/>|<property name="SoundThemeName" type="string" value="macos"/>|g' "$xfconf_dir/xfce4-settings-manager.xml"
+            if [ -f "$xfconf_file" ]; then
+                sed -i 's|<property name="EnableInputFeedbackSounds" type="bool" value="[^"]*"/>|<property name="EnableInputFeedbackSounds" type="bool" value="true"/>|g' "$xfconf_file"
+                sed -i 's|<property name="EnableEventSounds" type="bool" value="[^"]*"/>|<property name="EnableEventSounds" type="bool" value="true"/>|g' "$xfconf_file"
+                sed -i 's|<property name="SoundThemeName" type="string" value="[^"]*"/>|<property name="SoundThemeName" type="string" value="macos"/>|g' "$xfconf_file"
             else
-                cat > "$xfconf_dir/xfce4-settings-manager.xml" <<'END'
+                cat > "$xfconf_file" <<'END'
 <?xml version="1.0" encoding="UTF-8"?>
 <channel name="xfce4-settings-manager" version="1.0">
   <property name="last" type="empty">
@@ -139,27 +240,15 @@ END
             fi
             ;;
         *KDE*|*Plasma*)
-            local kde_config="$user_home/.config/plasmarc"
-            if [ -f "$kde_config" ]; then
-                if grep -q "\[Sounds\]" "$kde_config"; then
-                    sed -i '/\[Sounds\]/, /\[/ s|Theme=.*|Theme=macos|' "$kde_config"
-                else
-                    echo -e "\n[Sounds]\nTheme=macos" >> "$kde_config"
-                fi
-            else
-                cat > "$kde_config" <<'END'
-[Sounds]
-Theme=macos
-END
-            fi
+            _set_kde_sound_theme "$user_home/.config/plasmarc" "macos"
             ;;
         *Cinnamon*)
-            sudo -u "$SUDO_USER" gsettings set org.cinnamon.desktop.sound theme-name "macos" 2>/dev/null || true
-            sudo -u "$SUDO_USER" gsettings set org.cinnamon.desktop.sound input-feedback-sounds true 2>/dev/null || true
+            _run_gsettings set org.cinnamon.desktop.sound theme-name "macos"
+            _run_gsettings set org.cinnamon.desktop.sound input-feedback-sounds true
             ;;
         *MATE*)
-            sudo -u "$SUDO_USER" gsettings set org.mate.sound theme-name "macos" 2>/dev/null || true
-            sudo -u "$SUDO_USER" gsettings set org.mate.sound input-feedback-sounds true 2>/dev/null || true
+            _run_gsettings set org.mate.sound theme-name "macos"
+            _run_gsettings set org.mate.sound input-feedback-sounds true
             ;;
     esac
 }
@@ -169,60 +258,136 @@ toggle_sound_effects() {
     local desktop_env="$2"
     local enabled="$3"
 
+    local theme_name="freedesktop"
+    local feedback_enabled="false"
     if [ "$enabled" = "true" ]; then
         echo "Enabling macOS sound effects..."
+        theme_name="macos"
+        feedback_enabled="true"
     else
         echo "Disabling macOS sound effects..."
     fi
 
     case "$desktop_env" in
         *GNOME*|*Ubuntu*)
-            if [ "$enabled" = "true" ]; then
-                sudo -u "$SUDO_USER" gsettings set org.gnome.desktop.sound theme-name "macos" 2>/dev/null || true
-                sudo -u "$SUDO_USER" gsettings set org.gnome.desktop.sound input-feedback-sounds true 2>/dev/null || true
-            else
-                sudo -u "$SUDO_USER" gsettings set org.gnome.desktop.sound theme-name "freedesktop" 2>/dev/null || true
-                sudo -u "$SUDO_USER" gsettings set org.gnome.desktop.sound input-feedback-sounds false 2>/dev/null || true
-            fi
+            _run_gsettings set org.gnome.desktop.sound theme-name "$theme_name"
+            _run_gsettings set org.gnome.desktop.sound input-feedback-sounds "$feedback_enabled"
             ;;
         *XFCE*)
-            local xfconf_dir="$user_home/.config/xfce4/xfconf/xfce-perchannel-xml"
-            if [ -f "$xfconf_dir/xfce4-settings-manager.xml" ]; then
-                if [ "$enabled" = "true" ]; then
-                    sed -i 's|<property name="EnableInputFeedbackSounds" type="bool" value="false"/>|<property name="EnableInputFeedbackSounds" type="bool" value="true"/>|g' "$xfconf_dir/xfce4-settings-manager.xml"
-                    sed -i 's|<property name="EnableEventSounds" type="bool" value="false"/>|<property name="EnableEventSounds" type="bool" value="true"/>|g' "$xfconf_dir/xfce4-settings-manager.xml"
-                    sed -i 's|<property name="SoundThemeName" type="string" value=".*"/>|<property name="SoundThemeName" type="string" value="macos"/>|g' "$xfconf_dir/xfce4-settings-manager.xml"
-                else
-                    sed -i 's|<property name="EnableInputFeedbackSounds" type="bool" value="true"/>|<property name="EnableInputFeedbackSounds" type="bool" value="false"/>|g' "$xfconf_dir/xfce4-settings-manager.xml"
-                    sed -i 's|<property name="EnableEventSounds" type="bool" value="true"/>|<property name="EnableEventSounds" type="bool" value="false"/>|g' "$xfconf_dir/xfce4-settings-manager.xml"
-                    sed -i 's|<property name="SoundThemeName" type="string" value="macos"/>|<property name="SoundThemeName" type="string" value="freedesktop"/>|g' "$xfconf_dir/xfce4-settings-manager.xml"
-                fi
+            local xfconf_file="$user_home/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-settings-manager.xml"
+            if [ -f "$xfconf_file" ]; then
+                sed -i "s|<property name=\"EnableInputFeedbackSounds\" type=\"bool\" value=\"[^\"]*\"/>|<property name=\"EnableInputFeedbackSounds\" type=\"bool\" value=\"${feedback_enabled}\"/>|g" "$xfconf_file"
+                sed -i "s|<property name=\"EnableEventSounds\" type=\"bool\" value=\"[^\"]*\"/>|<property name=\"EnableEventSounds\" type=\"bool\" value=\"${feedback_enabled}\"/>|g" "$xfconf_file"
+                sed -i "s|<property name=\"SoundThemeName\" type=\"string\" value=\"[^\"]*\"/>|<property name=\"SoundThemeName\" type=\"string\" value=\"${theme_name}\"/>|g" "$xfconf_file"
             fi
+            ;;
+        *KDE*|*Plasma*)
+            local kde_config="$user_home/.config/plasmarc"
+            if [ "$enabled" = "true" ] || [ -f "$kde_config" ]; then
+                _set_kde_sound_theme "$kde_config" "$theme_name"
+            fi
+            ;;
+        *Cinnamon*)
+            _run_gsettings set org.cinnamon.desktop.sound theme-name "$theme_name"
+            _run_gsettings set org.cinnamon.desktop.sound input-feedback-sounds "$feedback_enabled"
+            ;;
+        *MATE*)
+            _run_gsettings set org.mate.sound theme-name "$theme_name"
+            _run_gsettings set org.mate.sound input-feedback-sounds "$feedback_enabled"
+            ;;
+    esac
+}
+
+_sound_effects_usage() {
+    cat <<EOF
+Usage: $0 [--base-url <url>] {install|enable|disable}
+
+Options:
+  --base-url <url>   Base URL for downloading sound files
+                     (default: $DEFAULT_SOUNDS_BASE_URL)
+  -h, --help         Show this help message
+
+Environment:
+  SOUNDS_BASE_URL    Overrides the default base URL when --base-url is not set
+EOF
+}
+
+_sound_effects_main() {
+    local base_url="$SOUNDS_BASE_URL"
+    local action=""
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -h|--help)
+                _sound_effects_usage
+                exit 0
+                ;;
+            --base-url=*)
+                base_url="${1#*=}"
+                if [ -z "$base_url" ]; then
+                    echo "Error: --base-url requires a non-empty value." >&2
+                    exit 1
+                fi
+                shift
+                ;;
+            --base-url)
+                if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+                    echo "Error: --base-url requires a non-empty value." >&2
+                    exit 1
+                fi
+                base_url="$2"
+                shift 2
+                ;;
+            -*)
+                echo "Error: Unknown option: $1" >&2
+                _sound_effects_usage >&2
+                exit 1
+                ;;
+            *)
+                if [ -n "$action" ]; then
+                    echo "Error: Unexpected argument: $1" >&2
+                    _sound_effects_usage >&2
+                    exit 1
+                fi
+                action="$1"
+                shift
+                ;;
+        esac
+    done
+
+    local user_home=""
+    if [ -n "${SUDO_USER:-}" ]; then
+        user_home="$(getent passwd "$SUDO_USER" | cut -d: -f6 || true)"
+    fi
+    if [ -z "$user_home" ]; then
+        user_home="$HOME"
+    fi
+
+    local desktop_env
+    desktop_env="$(detect_desktop_env)"
+
+    case "$action" in
+        install)
+            install_sound_effects "$user_home" "complete" "$base_url"
+            ;;
+        enable)
+            toggle_sound_effects "$user_home" "$desktop_env" true
+            ;;
+        disable)
+            toggle_sound_effects "$user_home" "$desktop_env" false
+            ;;
+        "")
+            _sound_effects_usage >&2
+            exit 1
+            ;;
+        *)
+            echo "Error: Unknown command: $action" >&2
+            _sound_effects_usage >&2
+            exit 1
             ;;
     esac
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
-    if [ -n "${SUDO_USER:-}" ]; then
-        USER_HOME="$(eval echo ~$SUDO_USER)"
-    else
-        USER_HOME="$HOME"
-    fi
-    DESKTOP_ENV="$(detect_desktop_env)"
-
-    case "${1:-}" in
-        install)
-            install_sound_effects "$USER_HOME" "complete"
-            ;;
-        enable)
-            toggle_sound_effects "$USER_HOME" "$DESKTOP_ENV" true
-            ;;
-        disable)
-            toggle_sound_effects "$USER_HOME" "$DESKTOP_ENV" false
-            ;;
-        *)
-            echo "Usage: $0 {install|enable|disable}"
-            exit 1
-            ;;
-    esac
+    _sound_effects_main "$@"
 fi
